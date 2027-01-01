@@ -79,9 +79,7 @@ def test_age_group_cut_points_belong_to_higher_group(age, age_group):
 
 
 def test_age_group_has_no_missing_values_and_agrees_with_very_elderly_flag():
-    out = HealthcareTemplate().engineer_features(
-        pd.DataFrame({"age": [0, 18, 40, 65, 80, 95]})
-    )
+    out = HealthcareTemplate().engineer_features(pd.DataFrame({"age": [0, 18, 40, 65, 80, 95]}))
 
     assert out["age_group"].notna().all()
     assert ((out["age_group"] == "very_old") == (out["very_elderly"] == 1)).all()
