@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -92,6 +93,12 @@ class Workspace:
         self.root = _default_root(root)
         self.models_dir = self.root / "models"
         self.models_dir.mkdir(parents=True, exist_ok=True)
+        self._experiment_index_lock = threading.Lock()
+        self._experiment_ledger_cache: dict[
+            str, tuple[tuple[int, int, int], tuple[tuple[str, str | None], ...]]
+        ] = {}
+        self._model_experiment_index: dict[str, str] = {}
+        self._model_hash_index: dict[str, tuple[str, str]] = {}
 
         if allowed_dirs is None:
             env = os.environ.get("AUTOXGB_ALLOWED_DIRS", "")
@@ -403,6 +410,26 @@ class Workspace:
         finally:
             temp.unlink(missing_ok=True)
 
+    def invalidate_experiment_index(self, experiment_id: str | None = None) -> None:
+        """Drop cached model-to-experiment ledger entries so the next lookup refreshes them."""
+        with self._experiment_index_lock:
+            if experiment_id is None:
+                self._experiment_ledger_cache.clear()
+                self._model_experiment_index.clear()
+                self._model_hash_index.clear()
+                return
+            self._experiment_ledger_cache.pop(experiment_id, None)
+            self._model_experiment_index = {
+                mid: eid
+                for mid, eid in self._model_experiment_index.items()
+                if eid != experiment_id
+            }
+            self._model_hash_index = {
+                digest: pair
+                for digest, pair in self._model_hash_index.items()
+                if pair[1] != experiment_id
+            }
+
     def governed_experiment(self, model_id: str) -> GovernedExperiment | None:
         """The governed experiment that fitted ``model_id``, or ``None`` for other models.
 
@@ -579,6 +606,7 @@ class Workspace:
     ) -> dict[str, Any]:
         """Global SHAP importance (mean |SHAP|), optionally a single-row breakdown."""
         top_k = _require_positive_int("top_k", top_k)
+        n_samples = _require_positive_int("n_samples", n_samples)
         meta = self.get_model(model_id)
         if data_path is None:
             if row_index is not None:
@@ -627,6 +655,40 @@ class Workspace:
                     for i in order
                 ],
             }
+        record()
+        return _jsonable(out)
+
+    def reason_codes(
+        self,
+        model_id: str,
+        data_path: str | Path,
+        max_reasons: int = 4,
+        codes: str | Path | dict[str, Any] | None = None,
+        n_samples: int = 500,
+    ) -> dict[str, Any]:
+        """Principal adverse-action reasons per row: SHAP folded to input columns,
+        adverse contributions only, optionally mapped via a YAML/CSV reason-code table."""
+        max_reasons = _require_positive_int("max_reasons", max_reasons)
+        n_samples = _require_positive_int("n_samples", n_samples)
+        meta = self.get_model(model_id)
+        trainer = self.load_trainer(model_id)
+        df = self.load_data(data_path)
+        record = self._scoring_guard(model_id, df, labelled=False, source="adverse_action_reasons")
+        X = self._features_for(meta, df)
+
+        from autoxgb.explainability.reason_codes import compute_reason_codes
+
+        try:
+            out = compute_reason_codes(
+                trainer,
+                X,
+                max_reasons=max_reasons,
+                codes=codes,
+                n_background=n_samples,
+            )
+        except ValueError as exc:
+            raise WorkspaceError(str(exc)) from exc
+        out["model_id"] = model_id
         record()
         return _jsonable(out)
 
@@ -818,19 +880,30 @@ class Workspace:
 def scoring_guard_for_file(
     model_path: str | Path, frame: pd.DataFrame, *, labelled: bool, source: str
 ) -> Callable[[], None]:
-    """Apply the holdout seal to a model given by file, when it is a workspace model.
+    """Apply the holdout seal to a model given by file, including copies outside the workspace.
 
-    The CLI loads models by path. A ``model.pkl`` inside the workspace (``AUTOXGB_HOME``)
-    is looked up by its model id; any other file gets a no-op.
+    A ``model.pkl`` inside ``AUTOXGB_HOME/models/<id>/`` is looked up directly by model id.
+    Any other readable file is matched by its SHA-256 fingerprint against governed fit
+    ledger entries so copied governed models remain subject to their experiment's seal.
     """
     path = Path(model_path).expanduser().resolve()
     root = _default_root()
     folder = path.parent
-    if path.name != "model.pkl" or folder.parent != root / "models":
+    if (
+        path.name == "model.pkl"
+        and folder.parent == root / "models"
+        and (folder / "meta.json").exists()
+    ):
+        return Workspace(root)._scoring_guard(folder.name, frame, labelled=labelled, source=source)
+    if not path.is_file() or not (root / "experiments").is_dir():
         return _nothing_to_record
-    if not (folder / "meta.json").exists():
+    from autoxgb.governance.experiment import _file_sha256, experiment_for_model_hash
+
+    match = experiment_for_model_hash(Workspace(root), _file_sha256(path))
+    if match is None:
         return _nothing_to_record
-    return Workspace(root)._scoring_guard(folder.name, frame, labelled=labelled, source=source)
+    model_id, experiment = match
+    return experiment.check_scoring(model_id, frame, labelled=labelled, source=source)
 
 
 def predict_with_probabilities(
